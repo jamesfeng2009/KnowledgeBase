@@ -525,6 +525,7 @@ class AgenticRAGEngine:
         intent: Any = None,
         allowed_classifications: list[str] | None = None,
         resume_state: dict[str, Any] | None = None,
+        message_id: str | None = None,
     ) -> AsyncIterator[SSEEvent | str]:
         """Agentic RAG 主入口（run 生命周期包装）— 委托 ``_answer_impl``。
 
@@ -561,6 +562,7 @@ class AgenticRAGEngine:
                 intent=intent,
                 allowed_classifications=allowed_classifications,
                 resume_state=resume_state,
+                message_id=message_id,
                 run_id=run_id,
             ):
                 yield chunk
@@ -613,6 +615,7 @@ class AgenticRAGEngine:
         intent: Any = None,
         allowed_classifications: list[str] | None = None,
         resume_state: dict[str, Any] | None = None,
+        message_id: str | None = None,
         run_id: str | None = None,
     ) -> AsyncIterator[SSEEvent | str]:
         """Agentic RAG 主入口实现 — 返回 SSE 事件流供前端实时消费。
@@ -964,6 +967,14 @@ class AgenticRAGEngine:
             recorder=_audit_recorder,
         )
         self._trace_ctx.start()
+        # 排查关联：根 Span ID 落 state — checkpoint 版本行据此跳转
+        # span 记录器 / Langfuse trace 瀑布（仅版本表存储）
+        _root_span_id = getattr(self._trace_ctx, "_root_span_id", None)
+        if _root_span_id:
+            state["_trace_id"] = str(_root_span_id)
+        # 排查关联：触发本次 run 的用户消息 ID（chat 路径传入）
+        if message_id:
+            state["_message_id"] = str(message_id)
 
         # 2.8 P2-B: 查询重写 — 检索前优化用户查询
         # 断点续跑且上次已完成重写时跳过（rewritten_query 随 checkpoint 恢复）

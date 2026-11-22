@@ -110,6 +110,14 @@ class AgentCheckpointVersion(Base):
     base_seq: Mapped[int] = mapped_column(
         Integer, default=0, nullable=False, comment="对应 EventLog seq"
     )
+    # 排查关联：本次 run 的根 Span ID（跳转 span 记录器 / Langfuse trace）
+    trace_id: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, comment="关联的根 Span / Trace ID"
+    )
+    # 排查关联：触发本次 run 的用户消息 ID（chat）或 Celery task_id
+    message_id: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, comment="关联的用户消息 ID / task_id"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=text("NOW()"),

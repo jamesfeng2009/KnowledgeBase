@@ -762,6 +762,11 @@ class ChatService:
                                 resume_state=(
                                     prepared.resume_state if _resume_active else None
                                 ),
+                                # 排查关联：触发本次 run 的用户消息 ID —
+                                # 落 checkpoint 版本行，消息 ↔ run 双向定位
+                                message_id=getattr(
+                                    self, "_last_user_message_id", None
+                                ),
                             ):
                                 # P4-B: 在 token 流中检查后台矛盾检测是否完成
                                 if contra_task and not contra_pushed and contra_task.done():

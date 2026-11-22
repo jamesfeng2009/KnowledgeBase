@@ -309,14 +309,20 @@ class CheckpointManager:
             {"session_id": session_id},
         )
         _next_version = int(_max_row.scalar() or 0) + 1
+        # 排查关联 ID（engine 塞进 state 的内部元数据，字符串安全）—
+        # 仅落版本历史表：trace_id → span 记录器 / Langfuse trace 瀑布，
+        # message_id → 触发本次 run 的用户消息 / Celery task
+        _trace_id = safe_state.get("_trace_id")
+        _message_id = safe_state.get("_message_id")
         await self.db.execute(
             text("""
                 INSERT INTO agent_checkpoint_versions
                     (session_id, version, run_id, agent_state, iteration,
-                     status, base_seq, created_at, tenant_id)
+                     status, base_seq, trace_id, message_id, created_at, tenant_id)
                 VALUES (:session_id, :version, CAST(:run_id AS uuid),
                         CAST(:state AS jsonb), :iteration, :status,
-                        :base_seq, NOW(), CAST(:tenant_id AS uuid))
+                        :base_seq, :trace_id, :message_id,
+                        NOW(), CAST(:tenant_id AS uuid))
                 ON CONFLICT (session_id, version) DO NOTHING
             """),
             {
@@ -328,6 +334,8 @@ class CheckpointManager:
                 "run_id": run_id,
                 "status": status,
                 "base_seq": base_seq,
+                "trace_id": _trace_id,
+                "message_id": _message_id,
             },
         )
         # 保留策略裁剪 — 每 session 只保留最近 N 版

@@ -43,7 +43,8 @@ async def _versions(db_session, session_id: str) -> list[dict]:
     rows = (
         await db_session.execute(
             sa.text(
-                "SELECT version, run_id::text, iteration, status, base_seq "
+                "SELECT version, run_id::text, iteration, status, base_seq, "
+                "trace_id, message_id "
                 "FROM agent_checkpoint_versions WHERE session_id = :s "
                 "ORDER BY version"
             ),
@@ -57,6 +58,8 @@ async def _versions(db_session, session_id: str) -> list[dict]:
             "iteration": r[2],
             "status": r[3],
             "base_seq": r[4],
+            "trace_id": r[5],
+            "message_id": r[6],
         }
         for r in rows
     ]
@@ -88,12 +91,21 @@ def retention_3(monkeypatch: pytest.MonkeyPatch):
 
 class TestVersionedHistory:
     async def test_versions_appended_per_save(self, db_session):
-        """每次 save 追加一行版本（version 递增），base_seq 落版本表。"""
+        """每次 save 追加一行版本（version 递增），base_seq 落版本表；
+        排查关联 ID（trace_id/message_id）随 state 内部元数据落版本行。"""
         mgr = _manager(db_session)
         sid = str(uuid.uuid4())
 
         assert await mgr.save_checkpoint(
-            sid, dict(REAL_STATE), 3, run_id=None, base_seq=7
+            sid,
+            {
+                **REAL_STATE,
+                "_trace_id": "span-root-123",
+                "_message_id": "msg-456",
+            },
+            3,
+            run_id=None,
+            base_seq=7,
         )
         assert await mgr.save_checkpoint(
             sid, {**REAL_STATE, "iteration": 4}, 4, base_seq=9
@@ -104,6 +116,10 @@ class TestVersionedHistory:
         assert [v["version"] for v in versions] == [1, 2]
         assert versions[0]["base_seq"] == 7
         assert versions[1]["base_seq"] == 9
+        # 排查关联：trace_id/message_id 落版本行（无值时为 NULL）
+        assert versions[0]["trace_id"] == "span-root-123"
+        assert versions[0]["message_id"] == "msg-456"
+        assert versions[1]["trace_id"] is None
         # 指针表与最新版本一致
         pointer = await _pointer_row(db_session, sid)
         assert pointer is not None
