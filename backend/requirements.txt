@@ -29,9 +29,7 @@ openai>=1.50.0
 cohere>=5.5.0
 
 # === RAG 引擎 ===
-langgraph>=0.2.50
-langchain-core>=0.3.20
-langgraph-checkpoint-postgres>=2.0.5
+# Agent Loop 为纯 Python 单轨实现，无框架依赖（LangGraph 已移除）
 
 # === LlamaIndex 数据层 ===
 llama-index-core>=0.12.0

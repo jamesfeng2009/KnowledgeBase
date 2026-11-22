@@ -79,7 +79,7 @@ db_required = pytest.mark.skipif(
 class TestReplayAlgorithm:
     """replay 方法重放语义测试 — 通过 mock list_after 验证算法。
 
-    重放语义（与 LangGraph Annotated[list, operator.add] 对齐）：
+    重放语义（list-extend 合并，对齐原 LangGraph reducer 语义约定）：
     - list 字段（messages/retrieved_docs/tool_results/quarantined_docs/milestones）：
       extend 到 base_state 对应字段
     - 其他字段：覆盖
@@ -1204,4 +1204,143 @@ async def test_checkpoint_save_drops_callables(db_session) -> None:
     assert loaded["retrieved_docs"] == [{"doc_id": "d1", "score": 0.9}]
 
     # 清理 — 不影响其他测试
+    await cp_manager.delete_checkpoint(session_id)
+
+
+# ======================================================================
+# P1-1: base_seq 方向性防御 + P1-2: 副作用标记对
+# ======================================================================
+
+
+@db_required
+@pytest.mark.asyncio
+async def test_base_seq_ahead_degrades_with_alert(db_session) -> None:
+    """快照超前于事件流（base_seq > last_seq）→ 告警降级，恢复不崩溃不漏放。
+
+    正常情况下不可能（同事务契约）；出现即跨会话错序或数据损坏。
+    恢复语义：宁多重放不可漏事件 — 降级 base_seq = last_seq。
+    """
+    from app.memory.checkpoint import CheckpointManager
+    from app.memory.event_log import EventLogManager
+
+    session_id = "test-cp-baseseq-ahead"
+    event_log = EventLogManager(db_session)
+    await event_log.append(
+        session_id=session_id,
+        event_type="node_end",
+        node_name="think",
+        output_data={"iteration": 1},
+        iteration=1,
+    )
+    cp_manager = CheckpointManager(db_session)
+    # 显式传入超前 base_seq=999（事件流实际只到 1）
+    await cp_manager.save_checkpoint_with_event_log(
+        session_id, {"iteration": 1}, iteration=1, base_seq=999
+    )
+
+    # 恢复 — 应告警降级并返回快照（无事件可重放）
+    loaded = await cp_manager.load_checkpoint_with_event_log(session_id)
+    assert loaded is not None
+    assert loaded["iteration"] == 1
+    assert "_uncertain_tools" not in loaded
+
+    await cp_manager.delete_checkpoint(session_id)
+
+
+@db_required
+@pytest.mark.asyncio
+async def test_marker_events_skipped_in_replay(db_session) -> None:
+    """tool_intent / tool_result 标记事件重放时跳过（非状态变换）。"""
+    from app.memory.event_log import EventLogManager
+
+    session_id = "test-el-marker-skip"
+    event_log = EventLogManager(db_session)
+    await event_log.append(
+        session_id=session_id,
+        event_type="tool_intent",
+        node_name="tool_call",
+        metadata={"call_id": "c1", "tool": "search"},
+        iteration=1,
+    )
+    await event_log.append(
+        session_id=session_id,
+        event_type="tool_result",
+        node_name="tool_call",
+        metadata={"call_id": "c1", "tool": "search", "status": "success"},
+        iteration=1,
+    )
+
+    state = await event_log.replay(session_id, {"iteration": 0}, after_seq=0)
+    # 标记事件不污染状态 — 无 call_id/tool 键泄入
+    assert "call_id" not in state
+    assert "tool" not in state
+
+    # 标记对完整闭合 → 无结果不确定项
+    uncertain = await event_log.detect_uncertain_tools(session_id, after_seq=0)
+    assert uncertain == []
+
+
+@db_required
+@pytest.mark.asyncio
+async def test_uncertain_tools_detection(db_session) -> None:
+    """有 intent 无 result 的工具调用 → 检测为结果不确定项（at-most-once）。"""
+    from app.memory.event_log import EventLogManager
+
+    session_id = "test-el-uncertain"
+    event_log = EventLogManager(db_session)
+    # 调用 1：intent + result（已闭合）
+    await event_log.append(
+        session_id=session_id,
+        event_type="tool_intent",
+        node_name="tool_call",
+        metadata={"call_id": "c1", "tool": "search"},
+        iteration=1,
+    )
+    await event_log.append(
+        session_id=session_id,
+        event_type="tool_result",
+        node_name="tool_call",
+        metadata={"call_id": "c1", "tool": "search", "status": "success"},
+        iteration=1,
+    )
+    # 调用 2：仅 intent（执行后崩溃 — 结果不确定）
+    await event_log.append(
+        session_id=session_id,
+        event_type="tool_intent",
+        node_name="tool_call",
+        metadata={"call_id": "c2", "tool": "document_get"},
+        iteration=1,
+    )
+
+    uncertain = await event_log.detect_uncertain_tools(session_id, after_seq=0)
+    assert uncertain == [{"call_id": "c2", "tool": "document_get"}]
+
+
+@db_required
+@pytest.mark.asyncio
+async def test_load_with_event_log_surfaces_uncertain_tools(db_session) -> None:
+    """混合恢复入口把不确定工具写入恢复状态 _uncertain_tools。"""
+    from app.memory.checkpoint import CheckpointManager
+    from app.memory.event_log import EventLogManager
+
+    session_id = "test-cp-uncertain-surface"
+    event_log = EventLogManager(db_session)
+    cp_manager = CheckpointManager(db_session)
+
+    await event_log.append(
+        session_id=session_id,
+        event_type="tool_intent",
+        node_name="tool_call",
+        metadata={"call_id": "cx", "tool": "web_search"},
+        iteration=1,
+    )
+    # 快照 base_seq=0 — 恢复时重放（含 intent 标记）并检测
+    await cp_manager.save_checkpoint_with_event_log(
+        session_id, {"iteration": 1}, iteration=1, base_seq=0
+    )
+
+    loaded = await cp_manager.load_checkpoint_with_event_log(session_id)
+    assert loaded is not None
+    assert loaded.get("_uncertain_tools") == [{"call_id": "cx", "tool": "web_search"}]
+
     await cp_manager.delete_checkpoint(session_id)

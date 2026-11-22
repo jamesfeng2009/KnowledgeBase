@@ -5,7 +5,7 @@ P1 核心表：当 DangerousToolGuard 拦截危险工具时，将审批请求持
 支持服务重启后恢复未决审批，以及前端通过 REST 端点审批/拒绝。
 
 设计决策：
-    - agent_state_snapshot 使用 JSONB 存储 AgentState 快照（非 LangGraph Checkpointer），
+    - agent_state_snapshot 使用 JSONB 存储 AgentState 快照（非框架 Checkpointer），
       原因：企业知识库场景为短任务，不需要版本树/分支恢复，JSONB 足够且更简单。
     - tenant_id 预留多租户隔离字段（当前不实施过滤逻辑）。
 """

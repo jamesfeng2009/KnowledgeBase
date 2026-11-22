@@ -1,5 +1,5 @@
 """
-Agent Event Log 模型 — 单一职责：LangGraph Agent Loop 事件流持久化。
+Agent Event Log 模型 — 单一职责：Agent Loop 事件流持久化。
 
 定位：与 agent_checkpoints 互补的混合恢复机制。
 - Checkpoint 保存状态快照（某一时刻的完整 state）
@@ -82,7 +82,7 @@ class AgentEventLog(Base):
         nullable=True,
         comment="节点输入摘要（已 PII 脱敏）",
     )
-    # 节点输出（state 增量 dict，重放时按 LangGraph reducer 语义合并）
+    # 节点输出（state 增量 dict，重放时按 list-extend 语义合并）
     output_data: Mapped[dict | None] = mapped_column(
         JSONB,
         nullable=True,

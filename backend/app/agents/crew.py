@@ -6,9 +6,9 @@
 3. 顺序执行：前一个 Agent 的输出作为后一个的输入
 4. 结果汇总：合并所有 Agent 的输出为最终回复
 
-与 LangGraph 的分工：
+分工：
   - CrewAI：管多 Agent 之间的协作（项目经理）
-  - LangGraph：管单个 Agent 内部的 Loop（个人工作流）
+  - AgenticRAGEngine：管单个 Agent 内部的 Loop（个人工作流）
 
 何时触发 CrewAI：
   - 简单任务（"公司报销流程是什么"）→ 直接走单个 Agent

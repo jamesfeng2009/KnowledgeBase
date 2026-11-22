@@ -1,7 +1,7 @@
 """
 Agent Loop 事件日志管理器 — 单一职责：与 Checkpoint 互补的混合恢复机制。
 
-定位：LangGraph Checkpoint 保存状态快照，EventLog 保存事件流，二者组合实现
+定位：Checkpoint 保存状态快照，EventLog 保存事件流，二者组合实现
 任意时间点状态恢复。
 
 设计理念（混合恢复）：
@@ -19,8 +19,18 @@ Agent Loop 事件日志管理器 — 单一职责：与 Checkpoint 互补的混�
     - node_end: Agent Loop 节点执行结束，含 output（state 增量）
     - node_start: 节点开始（可选，主要用于延迟统计）
     - state_update: 显式状态更新（如 budget 触发压缩）
+    - tool_intent / tool_result: 工具副作用标记对（P1-2）— 每次工具调用
+      执行前/后各写一条（metadata 含 call_id），仅用于崩溃窗口检测，
+      **重放时跳过**（非状态变换）。
 
-重放语义（与 LangGraph Annotated[list, operator.add] reducer 对齐）：
+副作用恢复语义（P1-2 显式声明）：
+    node_end 事件携带的 tool_results 属于有外部副作用的证据，恢复语义为
+    **at-most-once**：重放是纯状态变换（extend/覆盖），不重新执行外部
+    调用、也不能撤销已发生的效果。工具已执行但结果落盘前崩溃时，该调用
+    由 detect_uncertain_tools 标记进恢复状态的 ``_uncertain_tools``，
+    供上层策略消费（提示/幂等键/人工确认）。
+
+重放语义（list-extend 合并，对齐原 LangGraph reducer 语义约定）：
     - output_data 中的 list 字段（messages / retrieved_docs / tool_results）：
       重放时 extend 到 base_state 对应字段
     - 其他字段（标量 / dict）：覆盖 base_state 对应字段
@@ -62,7 +72,7 @@ _event_log_var: ContextVar[EventLogManager | None] = ContextVar(
     "event_log_manager", default=None
 )
 
-#: list 类型字段的合并策略 — extend（与 LangGraph Annotated[list, operator.add] 对齐）
+#: list 类型字段的合并策略 — extend（list-extend 重放语义）
 #: 重放时这些字段的 output_data 会被 extend 到 base_state 对应字段
 _LIST_FIELDS: frozenset[str] = frozenset(
     {
@@ -73,6 +83,9 @@ _LIST_FIELDS: frozenset[str] = frozenset(
         "milestones",
     }
 )
+
+#: 标记事件类型 — 仅用于崩溃窗口检测，重放时跳过（非状态变换，P1-2）
+_MARKER_EVENT_TYPES: frozenset[str] = frozenset({"tool_intent", "tool_result"})
 
 
 @dataclass
@@ -368,7 +381,7 @@ class EventLogManager:
     ) -> dict[str, Any]:
         """从 base_state 开始重放事件流，返回最终状态。
 
-        重放语义（与 LangGraph Annotated[list, operator.add] reducer 对齐）：
+        重放语义（list-extend 合并，对齐原 LangGraph reducer 语义约定）：
         - output_data 中的 list 字段（messages / retrieved_docs / tool_results）：
           extend 到 base_state 对应字段
         - 其他字段：覆盖 base_state 对应字段
@@ -388,12 +401,15 @@ class EventLogManager:
 
         applied_count = 0
         for event in events:
+            if event.event_type in _MARKER_EVENT_TYPES:
+                # P1-2: 标记事件（tool_intent/tool_result）非状态变换，跳过
+                continue
             output = event.output_data
             if not output or not isinstance(output, dict):
                 continue
             for key, value in output.items():
                 if key in _LIST_FIELDS:
-                    # list 字段：extend（与 LangGraph Annotated[list, operator.add] 对齐）
+                    # list 字段：extend（list-extend 重放语义）
                     if isinstance(value, list):
                         existing = state.get(key)
                         if isinstance(existing, list):
@@ -416,6 +432,40 @@ class EventLogManager:
             applied_events=applied_count,
         )
         return state
+
+    async def detect_uncertain_tools(
+        self,
+        session_id: str,
+        after_seq: int = 0,
+    ) -> list[dict[str, Any]]:
+        """检测崩溃窗口内"结果不确定"的工具调用（P1-2）。
+
+        副作用恢复语义为 at-most-once：工具执行成功但结果落盘前进程崩溃，
+        恢复后无法区分"已执行"与"未执行"。通过 tool_intent（执行前）/
+        tool_result（执行后）标记事件对匹配：有 intent 无 result 的调用
+        即为结果不确定项。
+
+        Args:
+            session_id: 会话 ID。
+            after_seq: 从此 seq 之后扫描（应等于 Checkpoint 的 base_seq）。
+
+        Returns:
+            ``[{"call_id": ..., "tool": ...}, ...]``（按发生顺序；无则空表）。
+        """
+        events = await self.list_after(session_id, after_seq=after_seq)
+        pending: dict[str, str] = {}  # call_id -> tool（保持插入序）
+        for event in events:
+            meta = event.metadata or {}
+            call_id = meta.get("call_id")
+            if not call_id:
+                continue
+            if event.event_type == "tool_intent":
+                pending[str(call_id)] = str(meta.get("tool", "unknown"))
+            elif event.event_type == "tool_result":
+                pending.pop(str(call_id), None)
+        return [
+            {"call_id": call_id, "tool": tool} for call_id, tool in pending.items()
+        ]
 
     # ------------------------------------------------------------------
     # 清理

@@ -74,7 +74,7 @@ async def _append_event_log(
     失败不抛异常 — 事件日志是 Checkpoint 的补充，不应阻塞主流程。
 
     output_data 语义：
-    - 节点返回 dict（LangGraph 标准模式）：作为 state 增量，可重放
+    - 节点返回 dict（state 增量模式）：作为 state 增量，可重放
     - 节点返回非 dict（str/None 等）：仅保存 result_preview，不可重放（审计用）
 
     Args:

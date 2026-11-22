@@ -11,7 +11,7 @@ RAG 引擎层 — 检索增强生成的完整流水线。
     - RerankerBase / get_reranker — 双模式重排器（Cohere / TEI）
     - CitationExtractor  — 引用标注提取器
     - Generator          — 答案生成器（流式）
-    - AgenticRAGEngine   — Agentic RAG 主引擎（Agent Loop，可选 LangGraph）
+    - AgenticRAGEngine   — Agentic RAG 主引擎（Agent Loop，纯 Python 单轨）
     - LlamaIndexPipeline — LlamaIndex 数据管道（文档解析 → 分块 → 索引 → 混合检索）
 
 典型用法::
@@ -29,10 +29,7 @@ RAG 引擎层 — 检索增强生成的完整流水线。
     async for chunk in engine.answer(query, user_id, session_id):
         yield chunk  # SSEEvent（thinking/retrieve/tool_call/...）或 str token
 
-LangGraph 可选路径（安装 langgraph 后）::
-
-    async for token in engine.answer_with_graph(query, user_id, session_id):
-        yield token  # 支持断点恢复
+断点恢复由自研 CheckpointManager（版本化快照 + EventLog 重放）承担。
 
 LlamaIndex 数据管道（安装 llama_index 后）::
 

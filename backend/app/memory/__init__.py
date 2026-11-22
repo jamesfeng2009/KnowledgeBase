@@ -6,7 +6,7 @@
 
 四级记忆（从快到慢）：
   L1 短期窗口：当前对话最近 N 条消息（由 Conversation/Message 表承载）
-  L2 Checkpoint 快照：LangGraph 会话状态持久化（PostgreSQL）
+  L2 Checkpoint 快照：Agent Loop 会话状态持久化（PostgreSQL，版本化）
   L3 Mem0 长期偏好：跨会话用户偏好和事实
   L4 工作记忆上下文：当前任务相关的实体和关系
 

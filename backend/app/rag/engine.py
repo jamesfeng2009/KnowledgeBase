@@ -1,12 +1,8 @@
 """
 Agentic RAG 主引擎 — 单一职责：编排 think → retrieve/tool_call → generate → reflect 循环。
 
-默认采用纯 Python 实现的 Agent Loop（不依赖 langgraph 库），通过 ``while`` 循环 +
-条件分支驱动状态流转，更简单且无外部依赖。
-
-当安装 ``langgraph`` 后，可通过 ``build_graph()`` / ``answer_with_graph()`` 切换为
-声明式状态图驱动，获得断点恢复（PostgresSaver）与图可视化等能力；未安装时回退到
-默认的 ``answer()`` 路径，功能完全等价。
+采用纯 Python 实现的 Agent Loop：``while`` 循环 + 条件分支驱动状态流转，
+无框架依赖（原 LangGraph 可选路径已随单轨化决策移除，见 P3-B → 单轨化）。
 
 循环结构::
 
@@ -20,7 +16,8 @@ Agentic RAG 主引擎 — 单一职责：编排 think → retrieve/tool_call →
     - **权限过滤在重排之前**（核心安全约束）：检索召回 → ABAC 权限过滤 → 重排；
     - ``answer()`` 返回 ``AsyncIterator[SSEEvent | str]`` 供 SSE 流式消费
       （SSE 事件：thinking/retrieve/tool_call/sources/quality/done；str：token）；
-    - ``answer_with_graph()`` 返回 ``AsyncIterator[str]``（LangGraph 可选路径）；
+    - 断点恢复由自研 CheckpointManager（版本化快照 + EventLog 重放）承担，
+      不再依赖框架 Checkpointer；
     - 工具调用通过 MCPClient 转发，不耦合具体工具实现。
 
 遵循单一职责：本模块只负责流程编排，检索/重排/生成/权限均委托注入的组件。
@@ -75,20 +72,6 @@ from app.utils.logger import get_logger
 from app.utils.request_context import get_request_id
 from app.utils.sse import SSEEvent, SSEEventType
 
-# 延迟导入 LangGraph（可能未安装）— 安装时可通过 build_graph() / answer_with_graph()
-# 使用声明式状态图驱动 Agent Loop，并支持 PostgresSaver 断点恢复；
-# 未安装时回退到默认的纯 Python answer() 路径，无任何功能损失。
-try:
-    from langgraph.checkpoint.postgres import PostgresSaver
-    from langgraph.graph import END, StateGraph
-
-    LANGGRAPH_AVAILABLE: bool = True
-except ImportError:
-    LANGGRAPH_AVAILABLE = False
-    StateGraph = None  # type: ignore[assignment, misc]
-    END = None  # type: ignore[assignment, misc]
-    PostgresSaver = None  # type: ignore[assignment, misc]
-
 log = get_logger(__name__)
 
 # 后台任务强引用集合 — 事件循环对 Task 仅持弱引用，不保存强引用任务可能
@@ -137,10 +120,16 @@ _RETRIEVE_TOP_K: int = 20
 # P1-10: 在线回退双跑评估的召回 top_k（小样本对比，控成本）
 _FALLBACK_EVAL_TOP_K: int = 5
 
-# P0: 规则级出口阈值 — 连续空检索触发 Clarify，同一决策/重复工具结果触发 Interrupt
-_CLARIFY_EMPTY_RETRIEVAL_THRESHOLD: int = 2
-_INTERRUPT_REPEATED_DECISION_THRESHOLD: int = 3
-_INTERRUPT_DEDUP_HITS_THRESHOLD: int = 3
+# P0: 规则级出口阈值 — 唯一权威在 loop_guards（纯函数，决策循环唯一判定源）
+from app.rag.loop_guards import (
+    CLARIFY_EMPTY_RETRIEVAL_THRESHOLD as _CLARIFY_EMPTY_RETRIEVAL_THRESHOLD,
+    INTERRUPT_DEDUP_HITS_THRESHOLD as _INTERRUPT_DEDUP_HITS_THRESHOLD,
+    INTERRUPT_REPEATED_DECISION_THRESHOLD as _INTERRUPT_REPEATED_DECISION_THRESHOLD,
+    clarify_exit_reached as _clarify_exit_reached,
+    max_iterations_exceeded as _max_iterations_exceeded,
+    repeated_decision_interrupt_reached as _repeated_decision_interrupt_reached,
+    repeated_result_interrupt_reached as _repeated_result_interrupt_reached,
+)
 # P2: think 动态上下文注入的最近观察条数 — 只取尾部 N 条，避免观察列表膨胀
 _OBSERVATIONS_IN_THINK: int = 5
 
@@ -236,7 +225,7 @@ def _state_fingerprint(state: AgentState) -> dict[str, Any]:
 
 
 class AgenticRAGEngine:
-    """Agentic RAG 引擎 — 纯 Python Agent Loop 实现（可选 LangGraph 状态图）。
+    """Agentic RAG 引擎 — 纯 Python Agent Loop 实现。
 
     使用方式::
 
@@ -251,14 +240,6 @@ class AgenticRAGEngine:
         # 默认路径（纯 Python while 循环）— yield SSEEvent | str
         async for chunk in engine.answer(query, user_id, session_id):
             yield chunk  # SSEEvent（thinking/retrieve/tool_call/...）或 str token
-
-    LangGraph 可选路径（安装 langgraph 后）::
-
-        from langgraph.checkpoint.postgres import PostgresSaver
-        checkpointer = PostgresSaver(async_connection_string)
-        engine = AgenticRAGEngine(..., checkpointer=checkpointer)
-        async for token in engine.answer_with_graph(query, user_id, session_id):
-            yield token  # 支持断点恢复
     """
 
     def __init__(
@@ -271,7 +252,6 @@ class AgenticRAGEngine:
         cache: TokenCache | None = None,
         permission_filter: PermissionFilter | None = None,
         max_iterations: int = _DEFAULT_MAX_ITERATIONS,
-        checkpointer: Any = None,
         tool_guard: DangerousToolGuard | None = None,
         quality_guard: Any = None,
         query_rewriter: Any = None,
@@ -298,11 +278,6 @@ class AgenticRAGEngine:
             except Exception as exc:
                 log.warning("engine.faq_matcher_init_failed", error=str(exc))
                 self._faq_matcher = None
-        # LangGraph 断点保存器（可选）— 传入 PostgresSaver 实例后，
-        # build_graph() 会将其编译进状态图，支持中断恢复。
-        self._checkpointer = checkpointer
-        # 编译后的状态图缓存（首次 build_graph 后复用）。
-        self._compiled_graph: Any = None
         # LangFuse 追踪上下文 / 去重器 / 预算管理器 / 重试计数 / 用量累加器
         # 均为请求级状态 — 不在此处赋值，由下方 ContextVar 属性按请求上下文
         # 惰性创建，避免单例引擎在并发请求间互相污染（P0 并发修复）。
@@ -549,8 +524,98 @@ class AgenticRAGEngine:
         filters: dict[str, Any] | None = None,
         intent: Any = None,
         allowed_classifications: list[str] | None = None,
+        resume_state: dict[str, Any] | None = None,
     ) -> AsyncIterator[SSEEvent | str]:
-        """Agentic RAG 主入口 — 返回 SSE 事件流供前端实时消费。
+        """Agentic RAG 主入口（run 生命周期包装）— 委托 ``_answer_impl``。
+
+        run 生命周期职责：
+            - 生成本次 run 的 ``run_id``（uuid4），贯穿 state / checkpoint /
+              收尾标记，是并发写防御与"只标记自己的 run"的权威依据；
+            - 正常结束标 completed、异常（含客户端断连 GeneratorExit）标
+              failed — 修复此前 chat 路径 checkpoint 永远停留 running、
+              每次新提问误报"上次未完成"的存量问题；
+            - ``resume_state`` 透传给实现体做断点续跑。
+
+        Args:
+            resume_state: 可选，上次中断 run 恢复的状态快照（由 chat_service
+                从 checkpoint 加载并剥离内部元数据后传入）。None = 全新 run。
+            其余参数见 ``_answer_impl`` docstring。
+        """
+        run_id = str(uuid.uuid4())
+        _final_status = "completed"
+        try:
+            async for chunk in self._answer_impl(
+                query=query,
+                user_id=user_id,
+                session_id=session_id,
+                kb_ids=kb_ids,
+                memory_context=memory_context,
+                tenant_id=tenant_id,
+                db=db,
+                user_uuid=user_uuid,
+                conversation_focus=conversation_focus,
+                drift_info=drift_info,
+                permission_filter=permission_filter,
+                cache_scope=cache_scope,
+                filters=filters,
+                intent=intent,
+                allowed_classifications=allowed_classifications,
+                resume_state=resume_state,
+                run_id=run_id,
+            ):
+                yield chunk
+        except BaseException:
+            # 异常 / 客户端断连（GeneratorExit）— run 未正常收尾，标 failed
+            _final_status = "failed"
+            raise
+        finally:
+            # run 收尾标记（best-effort）— WHERE 限定 run_id，并发下只改
+            # 自己的 run；无匹配行（本轮从未写过 checkpoint）时静默跳过。
+            if db is not None and db is not False:
+                try:
+                    from app.core.tenant_context import session_tenant_id, system_scope
+                    from app.memory.checkpoint import CheckpointManager
+
+                    manager = CheckpointManager(db)
+                    if await session_tenant_id(db) is None:
+                        async with system_scope(
+                            db, reason="engine.complete_run_single_tenant"
+                        ):
+                            await manager.complete_run(
+                                session_id, run_id, _final_status
+                            )
+                    else:
+                        await manager.complete_run(session_id, run_id, _final_status)
+                except Exception as exc:
+                    log.warning(
+                        "engine.complete_run_failed",
+                        session_id=session_id,
+                        run_id=run_id,
+                        status=_final_status,
+                        error=str(exc),
+                    )
+
+    async def _answer_impl(
+        self,
+        query: str,
+        user_id: str,
+        session_id: str,
+        kb_ids: list[str] | None = None,
+        memory_context: str = "",
+        tenant_id: str | None = None,
+        db: Any = None,
+        user_uuid: uuid.UUID | None = None,
+        conversation_focus: dict[str, Any] | None = None,
+        drift_info: dict[str, Any] | None = None,
+        permission_filter: PermissionFilter | None = None,
+        cache_scope: str | None = None,
+        filters: dict[str, Any] | None = None,
+        intent: Any = None,
+        allowed_classifications: list[str] | None = None,
+        resume_state: dict[str, Any] | None = None,
+        run_id: str | None = None,
+    ) -> AsyncIterator[SSEEvent | str]:
+        """Agentic RAG 主入口实现 — 返回 SSE 事件流供前端实时消费。
 
         P0-2 重构：从仅生成阶段 yield token 升级为全流程 yield SSE 事件，
         让用户在 think / retrieve / tool_call 阶段就能看到实时进度。
@@ -764,6 +829,102 @@ class AgenticRAGEngine:
             # 写入 _span_evidence 供 trace 回放追溯"哪一版资料造成了这个答案"。
             "kb_version_snapshot": datetime.now(timezone.utc).isoformat(),
         }
+        # run 归属 — 贯穿 state / checkpoint / 收尾标记（answer 包装层生成）
+        if run_id:
+            state["_run_id"] = run_id
+
+        # ------------------------------------------------------------------
+        # 断点续跑（P0-1 升级：标记提示 → 自动续跑）
+        # ------------------------------------------------------------------
+        # 恢复注入契约（fail-closed）：resume_state 由 chat_service 从
+        # checkpoint 加载后传入，请求级字段（权限过滤器/密级白名单等）
+        # 必须由调用方按**本次请求**重新注入 — 恢复后的 state 不等于
+        # 崩溃前的 state（防腐蚀剔除的 callable 不可序列化）。校验不过
+        # 则丢弃 resume_state 按新 run 执行，绝不带脏状态续跑。
+        _resumed = False
+        if resume_state:
+            _contract_ok = bool(user_id) and permission_filter is not None
+            _dropped_fields = resume_state.get("_dropped_fields") or []
+            if not _contract_ok:
+                log.warning(
+                    "engine.resume_contract_failed",
+                    alert=True,
+                    session_id=session_id,
+                    has_permission_filter=permission_filter is not None,
+                )
+                yield SSEEvent(
+                    data={
+                        "content": "恢复校验未通过，按新问题重新执行。",
+                        "reason": "resume_contract_failed",
+                    },
+                    event=SSEEventType.THINKING,
+                )
+                resume_state = None
+            else:
+                if _dropped_fields:
+                    # 防腐蚀剔除字段已在 checkpoint 中持久化 — 恢复侧显式
+                    # 告警（请求级对象由本次请求参数重新注入，缺口可见）
+                    log.warning(
+                        "engine.resume_state_dropped_fields",
+                        session_id=session_id,
+                        dropped=_dropped_fields[:10],
+                    )
+                # 持久字段 overlay — 先按本次请求构建新 state（请求级字段
+                # 已新鲜），再合并上次 run 的执行现场（不得覆盖请求级字段）
+                _RESUME_FIELDS = (
+                    "messages",
+                    "retrieved_docs",
+                    "tool_results",
+                    "iteration",
+                    "plan_steps",
+                    "replan_count",
+                    "scratchpad",
+                    "observations",
+                    "success_criteria",
+                    "constraint_context",
+                    "injected_constraints",
+                    "retrieval_retry_count",
+                    "rewritten_query",
+                    "_clarify_exit",
+                    "_interrupt_exit",
+                    "_same_decision_count",
+                    "_empty_retrieval_count",
+                )
+                for _field in _RESUME_FIELDS:
+                    if _field in resume_state and resume_state[_field] is not None:
+                        state[_field] = resume_state[_field]
+                _resumed = True
+                _resumed_iteration = int(state.get("iteration", 0))
+                log.info(
+                    "engine.resume_from_checkpoint",
+                    session_id=session_id,
+                    resumed_iteration=_resumed_iteration,
+                )
+                yield SSEEvent(
+                    data={
+                        "content": f"检测到上次回答未完成，已从第 {_resumed_iteration} 轮断点续跑。",
+                        "reason": "resumed_run",
+                        "resumed_iteration": _resumed_iteration,
+                    },
+                    event=SSEEventType.THINKING,
+                )
+                # 副作用崩溃窗口：上次 run"有 intent 无 result"的工具（
+                # at-most-once 语义）以 WARNING 透出，供上层策略/用户感知
+                _uncertain = resume_state.get("_uncertain_tools") or []
+                if _uncertain:
+                    yield SSEEvent(
+                        data={
+                            "content": (
+                                f"上次执行中有 {len(_uncertain)} 个工具调用结果不确定"
+                                "（执行后崩溃），本次续跑不会重复执行。"
+                            ),
+                            "reason": "uncertain_tools",
+                            "tools": [
+                                u.get("tool", "unknown") for u in _uncertain
+                            ],
+                        },
+                        event=SSEEventType.THINKING,
+                    )
         # P0-Stage2: 重置用量累加器
         self._accumulated_usage = {"input_tokens": 0, "output_tokens": 0, "model": ""}
 
@@ -805,7 +966,10 @@ class AgenticRAGEngine:
         self._trace_ctx.start()
 
         # 2.8 P2-B: 查询重写 — 检索前优化用户查询
-        if self._query_rewriter is not None:
+        # 断点续跑且上次已完成重写时跳过（rewritten_query 随 checkpoint 恢复）
+        if self._query_rewriter is not None and not (
+            _resumed and state.get("rewritten_query")
+        ):
             try:
                 # P1-10: 在线回退 — 开关开启时注入召回评估器（小 top_k 双跑对比，
                 # 判定结果随 rewriter LRU 缓存复用，同一查询只双跑一次）。
@@ -1269,330 +1433,6 @@ class AgenticRAGEngine:
         )
 
     # ------------------------------------------------------------------
-    # LangGraph 可选路径 — 声明式状态图 + 断点恢复
-    # ------------------------------------------------------------------
-    # 以下方法仅在 LANGGRAPH_AVAILABLE 时可用；未安装 LangGraph 时调用
-    # 会抛出 RuntimeError，调用方应回退到默认的 answer() 路径。
-    # 图结构与纯 Python Agent Loop 完全等价：
-    #   START → think → [retrieve | tool_call | generate] → ... → generate → reflect → END
-
-    def build_graph(self) -> Any:
-        """构建并编译 LangGraph 状态图（声明式 Agent Loop）。
-
-        将 think → retrieve/tool_call → generate → reflect 的循环
-        声明式化为 StateGraph，节点间通过条件边路由，可附加 checkpointer
-        实现中断恢复。图结构::
-
-            START → think ──┬─ retrieve ─→ think（循环）
-                             ├─ tool_call ─→ think（循环）
-                             └─ generate  ─→ reflect ─→ END
-
-        Returns:
-            编译后的可执行图（CompiledGraph）。
-
-        Raises:
-            RuntimeError: LangGraph 未安装时抛出。
-        """
-        if not LANGGRAPH_AVAILABLE:
-            raise RuntimeError(
-                "LangGraph not installed — 使用 pip install langgraph 后重试，"
-                "或回退到默认的 answer() 方法。"
-            )
-
-        graph: Any = StateGraph(AgentState)
-
-        # 注册节点 — 复用现有私有方法的逻辑
-        graph.add_node("think", self._graph_think)
-        graph.add_node("retrieve", self._graph_retrieve)
-        graph.add_node("tool_call", self._graph_tool_call)
-        graph.add_node("generate", self._graph_generate)
-        graph.add_node("reflect", self._graph_reflect)
-
-        # 入口边
-        graph.set_entry_point("think")
-
-        # think → 条件路由（retrieve / tool_call / generate）
-        graph.add_conditional_edges(
-            "think",
-            self._route_after_think,
-            {
-                "retrieve": "retrieve",
-                "tool_call": "tool_call",
-                "generate": "generate",
-            },
-        )
-        # retrieve / tool_call 完成后回到 think 继续循环
-        graph.add_edge("retrieve", "think")
-        graph.add_edge("tool_call", "think")
-        # generate → reflect → END
-        graph.add_edge("generate", "reflect")
-        graph.add_edge("reflect", END)
-
-        compiled = graph.compile(checkpointer=self._checkpointer)
-        self._compiled_graph = compiled
-        log.info("engine.graph.built", checkpointer=self._checkpointer is not None)
-        return compiled
-
-    def _get_or_build_graph(self) -> Any:
-        """获取已编译的图（复用缓存，避免重复编译）。"""
-        if self._compiled_graph is None:
-            self.build_graph()
-        return self._compiled_graph
-
-    async def answer_with_graph(
-        self,
-        query: str,
-        user_id: str,
-        session_id: str,
-        kb_ids: list[str] | None = None,
-        memory_context: str = "",
-        tenant_id: str | None = None,
-        cache_scope: str | None = None,
-    ) -> AsyncIterator[str]:
-        """LangGraph 驱动的 RAG 入口 — 返回答案 token 流。
-
-        与 ``answer()`` 的区别：使用编译后的 StateGraph 驱动 Agent Loop，
-        支持 checkpointer 断点恢复（如 PostgresSaver）。逻辑与 answer() 等价，
-        但路由由图边声明式完成，而非 while 循环。
-
-        Args:
-            query: 用户问题。
-            user_id: 当前用户 ID（用于权限过滤）。
-            session_id: 会话 ID（同时用作 LangGraph thread_id）。
-            kb_ids: 可选，限定检索的知识库范围。
-            memory_context: 记忆引擎提供的上下文。
-            tenant_id: 租户 ID（答案缓存按租户隔离，防止跨租户答案泄漏）。
-            cache_scope: 可选，权限视图指纹 — 参与答案缓存 key 计算，
-                不同权限视图的用户互不可见（与 answer() 语义一致）。
-
-        Yields:
-            str: 答案文本片段。
-        """
-        if not LANGGRAPH_AVAILABLE:
-            raise RuntimeError(
-                "LangGraph not installed — 请回退到默认的 answer() 方法。"
-            )
-
-        # 无可访问知识库时跳过缓存读取（与 answer() 行为一致）
-        no_kb_access = kb_ids is not None and len(kb_ids) == 0
-        # 1. 缓存命中检查（与 answer() 行为一致，key 含 tenant_id + scope）
-        if self.cache is not None and not no_kb_access:
-            try:
-                cached = await self.cache.get(
-                    query, tenant_id=tenant_id, scope=cache_scope
-                )
-                if cached is not None:
-                    log.info("engine.cache.hit", session_id=session_id)
-                    yield cached
-                    return
-            except Exception as exc:
-                log.warning("engine.cache.get_error", error=str(exc))
-
-        # 2. 初始化状态
-        state: AgentState = {
-            "query": query,
-            "user_id": user_id,
-            "session_id": session_id,
-            "messages": [],
-            "retrieved_docs": [],
-            "tool_results": [],
-            "answer": "",
-            "iteration": 0,
-            "max_iterations": self._effective_max_iterations(),
-            # 检索质量守卫重试计数 — run 内执行现场，随 state 存亡
-            "retrieval_retry_count": 0,
-            "kb_ids": kb_ids,
-            "memory_context": memory_context,
-            "_decision": "",
-            "_stream_tokens": [],
-        }
-
-        # 3. 执行状态图（流式捕获 generate 节点的 token）
-        compiled = self._get_or_build_graph()
-        config: dict[str, Any] = {"configurable": {"thread_id": session_id}}
-        answer_parts: list[str] = []
-        # 捕获 retrieve 节点产出的文档列表（用于缓存 doc_ids 失效关联）
-        graph_retrieved_docs: list[dict[str, Any]] = []
-
-        try:
-            async for output in compiled.astream(
-                state,
-                config=config,
-                stream_mode="updates",
-            ):
-                # stream_mode="updates" 每个节点完成后 yield 该节点的状态增量。
-                # 不同 LangGraph 版本返回 dict 或 (node_name, update) 元组，统一规整。
-                update: dict[str, Any] = (
-                    output
-                    if isinstance(output, dict)
-                    else output[1]
-                    if isinstance(output, tuple) and len(output) >= 2
-                    else {}
-                )
-                if not isinstance(update, dict):
-                    continue
-                # retrieve 节点完成后记录候选文档（后序节点可能继续补充）
-                docs_update = update.get("retrieved_docs")
-                if docs_update:
-                    graph_retrieved_docs = list(docs_update)
-                # generate 节点完成后，逐 token 回放给消费者
-                tokens = update.get("_stream_tokens")
-                if tokens:
-                    for token in tokens:
-                        answer_parts.append(token)
-                        yield token
-        except Exception as exc:
-            log.error("engine.graph.stream_error", error=str(exc))
-            if answer_parts:
-                # 已有部分答案流出 — 无法撤回，直接结束（不写缓存/不持久化错误）
-                return
-            # 无任何答案产出 — 原样抛出。错误文本不得作为答案 yield，
-            # 否则消费方会把它当 assistant 消息持久化 / 写入缓存，
-            # 且向用户泄漏内部错误细节（与 Generator.generate 的契约一致：
-            # 失败时抛出而非产出，上层决定降级策略）。
-            raise
-
-        # 4. 回写缓存（key 含 tenant_id + 权限视图 scope，
-        # 跨租户 / 跨权限视图互不可见）
-        # 修复：优先使用图最终状态中的 answer — reflect 节点若触发
-        # 忠实度重生成，最终 answer 与流式回放token拼接的旧答案不同，
-        # 缓存必须写入新答案；同时携带 doc_ids 支持文档更新主动失效。
-        answer = "".join(answer_parts)
-        final_values: dict[str, Any] = {}
-        try:
-            final_snapshot = await compiled.aget_state(config)
-            final_values = getattr(final_snapshot, "values", None) or {}
-            final_answer = final_values.get("answer")
-            if isinstance(final_answer, str) and final_answer:
-                answer = final_answer
-        except Exception:
-            pass  # 无法读取最终状态时回退到流式拼接答案
-        # 质量门禁（与 answer() 主链路一致）：低置信 / 被拦截
-        # （矛盾 block / 高风险 block）的答案不写缓存，防止低质量答案被复用。
-        # 无可访问知识库（no_kb_access）时同样不写缓存。
-        # 标记位由 reflect 节点写入图最终状态。
-        _cacheable = (
-            answer
-            and not no_kb_access
-            and not (
-                final_values.get("low_confidence")
-                or final_values.get("contradiction_blocked")
-                or final_values.get("high_risk_blocked")
-                or final_values.get("constraint_blocked")
-            )
-        )
-        if self.cache is not None and _cacheable:
-            try:
-                doc_ids = (
-                    list(
-                        {
-                            str(d.get("doc_id"))
-                            for d in graph_retrieved_docs
-                            if d.get("doc_id")
-                        }
-                    )
-                    or None
-                )
-                await self.cache.set(
-                    query,
-                    answer,
-                    tenant_id=tenant_id,
-                    doc_ids=doc_ids,
-                    scope=cache_scope,
-                )
-            except Exception as exc:
-                log.warning("engine.cache.set_error", error=str(exc))
-        elif self.cache is not None and answer:
-            log.info(
-                "engine.graph.cache.skip_low_quality",
-                session_id=session_id,
-                low_confidence=bool(final_values.get("low_confidence")),
-                contradiction_blocked=bool(final_values.get("contradiction_blocked")),
-                high_risk_blocked=bool(final_values.get("high_risk_blocked")),
-                constraint_blocked=bool(final_values.get("constraint_blocked")),
-            )
-
-    # ------------------------------------------------------------------
-    # LangGraph 节点实现 — 复用现有 _think / _retrieve / _tool_call / _reflect
-    # ------------------------------------------------------------------
-
-    async def _graph_think(self, state: AgentState) -> dict[str, Any]:
-        """think 节点 — 递增迭代计数并决策下一步路由。
-
-        契约说明（LangGraph 状态更新语义）：
-            本方法对 ``state["iteration"]`` 的就地写入**不会**进入
-            checkpointer 快照 — LangGraph 只把节点返回的增量 dict
-            合并进通道并落 checkpoint。就地写的唯一作用是让本轮节点内
-            调用的 ``_think()`` 读到新鲜的 iteration 值（其 dynamic
-            parts 需要展示当前轮次）。因此两个写入必须同时保留：
-            删除就地写会导致 _think 状态行显示旧轮次；删除返回值会
-            导致 checkpoint 中 iteration 永不更新。语义由
-            test_b6_graph_checkpoint_semantics.py 锁定。
-
-        返回 ``_decision`` 供条件边读取；超限时强制路由到 generate。
-        """
-        iteration = state.get("iteration", 0) + 1
-        max_iter = state.get("max_iterations", self.max_iterations)
-        state["iteration"] = iteration
-
-        if iteration > max_iter:
-            log.info(
-                "engine.graph.max_iterations",
-                iteration=iteration,
-                session_id=state.get("session_id", ""),
-            )
-            decision = "generate"
-        else:
-            decision = await self._think(state)
-
-        return {"iteration": iteration, "_decision": decision}
-
-    @staticmethod
-    def _route_after_think(state: AgentState) -> str:
-        """条件路由函数 — 读取 think 节点产出的 ``_decision`` 决定下一节点。"""
-        decision = state.get("_decision", "generate")
-        if decision in ("retrieve", "tool_call", "generate"):
-            return decision
-        return "generate"
-
-    async def _graph_retrieve(self, state: AgentState) -> dict[str, Any]:
-        """retrieve 节点 — 委托现有 ``_retrieve`` 完成检索 → 权限过滤 → 重排。"""
-        await self._retrieve(state, state.get("kb_ids"))
-        return {"retrieved_docs": state.get("retrieved_docs", [])}
-
-    async def _graph_tool_call(self, state: AgentState) -> dict[str, Any]:
-        """tool_call 节点 — 委托现有 ``_tool_call`` 通过 MCPClient 调用工具。"""
-        await self._tool_call(state)
-        return {"tool_results": state.get("tool_results", [])}
-
-    async def _graph_generate(self, state: AgentState) -> dict[str, Any]:
-        """generate 节点 — 流式生成答案并收集 token 供 answer_with_graph 回放。
-
-        将 ``Generator.generate`` 的逐 token 输出收集到 ``_stream_tokens``，
-        同时拼接为完整答案写入 ``answer``。
-        """
-        tokens: list[str] = []
-        async for token in self.generator.generate(
-            query=state.get("query", ""),
-            retrieved_docs=state.get("retrieved_docs", []),
-            tool_results=state.get("tool_results", []),
-            memory_context=state.get("memory_context", ""),
-            constraint_context=state.get("constraint_context"),
-        ):
-            tokens.append(token)
-
-        return {
-            "answer": "".join(tokens),
-            "_stream_tokens": tokens,
-        }
-
-    async def _graph_reflect(self, state: AgentState) -> dict[str, Any]:
-        """reflect 节点 — 委托现有 ``_reflect`` 进行自我反思（非流式）。"""
-        state["answer"] = state.get("answer", "")
-        await self._reflect(state)
-        return {}
-
-    # ------------------------------------------------------------------
     # 决策循环（纯 Python while + 条件分支）
     # ------------------------------------------------------------------
 
@@ -1600,7 +1440,7 @@ class AgenticRAGEngine:
         """执行 think → retrieve/tool_call 的循环（非流式版本，向后兼容）。
 
         委托给 ``_run_decision_loop_streaming`` 并排空事件流，
-        供 ``answer_with_graph`` 及测试用例调用。
+        供测试用例调用。
 
         历史文档参考：
             P0-Opt2: Live-Zone 增量上下文传递 — 循环开始前初始化稳定前缀
@@ -1640,10 +1480,13 @@ class AgenticRAGEngine:
 
         # P0-Opt2: 初始化稳定前缀 — system prompt（无动态内容）+ user query
         # 此前缀在整个循环中不修改，保证 Anthropic Prompt Cache 命中。
-        state["messages"] = [
-            {"role": "system", "content": _THINK_SYSTEM_STABLE},
-            {"role": "user", "content": state["query"]},
-        ]
+        # 断点续跑：messages 随 checkpoint 恢复（含上次 run 的稳定前缀与
+        # 增量观察摘要），非空时不得覆盖 — 否则续跑丢失执行现场。
+        if not state.get("messages"):
+            state["messages"] = [
+                {"role": "system", "content": _THINK_SYSTEM_STABLE},
+                {"role": "user", "content": state["query"]},
+            ]
 
         # P1-9: 生成初始计划状态清单（失败降级为默认两步计划，不阻塞循环）
         # P1: 同时产出成功标准（Goal State），供 _reflect 对照判定 Finish
@@ -1658,10 +1501,11 @@ class AgenticRAGEngine:
                 state["plan_steps"] = []
 
         # P1-9: 同一决策连续重复计数（偏离检测启发式触发器之一）
+        # 断点续跑：计数器随 checkpoint 恢复（state 内执行现场）
         _last_decision: str | None = None
-        _same_decision_count: int = 0
+        _same_decision_count: int = int(state.get("_same_decision_count", 0) or 0)
         # P0: 连续空检索计数（Clarify 出口触发器）
-        _empty_retrieval_count: int = 0
+        _empty_retrieval_count: int = int(state.get("_empty_retrieval_count", 0) or 0)
 
         while True:
             # P0-3: 四轴硬预算前置闸门 —— turns/seconds/tokens/cost_usd 任一触顶即硬停。
@@ -1701,7 +1545,7 @@ class AgenticRAGEngine:
                 break
 
             state["iteration"] += 1
-            if state["iteration"] > state["max_iterations"]:
+            if _max_iterations_exceeded(state["iteration"], state["max_iterations"]):
                 state["_max_iter_hit"] = True
                 log.warning(
                     "engine.max_iterations_reached",
@@ -1747,7 +1591,7 @@ class AgenticRAGEngine:
 
             # P0: Interrupt 出口 — 同一决策连续重复 ≥ 阈值 → 无可行路径，直接中断
             # （替代"硬跑满 max_iterations 再兜底"，避免原地兜圈浪费 token）
-            if _same_decision_count >= _INTERRUPT_REPEATED_DECISION_THRESHOLD:
+            if _repeated_decision_interrupt_reached(_same_decision_count):
                 state["_interrupt_exit"] = True
                 log.info(
                     "engine.interrupt_exit",
@@ -1795,7 +1639,7 @@ class AgenticRAGEngine:
                     _empty_retrieval_count += 1
                 else:
                     _empty_retrieval_count = 0
-                if _empty_retrieval_count >= _CLARIFY_EMPTY_RETRIEVAL_THRESHOLD:
+                if _clarify_exit_reached(_empty_retrieval_count):
                     state["_clarify_exit"] = True
                     log.info(
                         "engine.clarify_exit",
@@ -1851,6 +1695,21 @@ class AgenticRAGEngine:
                             },
                             event=SSEEventType.THINKING,
                         )
+
+                # P2-CR: 本轮动作完成即落 checkpoint（快照 + EventLog base_seq）
+                # 单次 run 中途崩溃可从最近一轮断点恢复，而非整轮重来。
+                if not await self._save_loop_checkpoint(state, db):
+                    # 并发败者 fail-closed：另一存活 run 持有 checkpoint，
+                    # 继续执行只会烧 token 输出重复答案 → 中止本 run
+                    yield SSEEvent(
+                        data={
+                            "type": "error",
+                            "message": "该会话正在其他端处理中，本次回答已中止。",
+                            "reason": "run_aborted_clobber",
+                        },
+                        event=SSEEventType.ERROR,
+                    )
+                    return
                 continue
             if decision == "tool_call":
                 # P0-3: 压栈记录 tool_call 节点 Span — 生产路径直接调用
@@ -1944,7 +1803,7 @@ class AgenticRAGEngine:
                                 session_id=state["session_id"],
                             )
                         # P0: Interrupt 出口 — 重复工具结果 ≥ 阈值 → 无可行路径，中断
-                        if state["_dedup_hits"] >= _INTERRUPT_DEDUP_HITS_THRESHOLD:
+                        if _repeated_result_interrupt_reached(state["_dedup_hits"]):
                             state["_interrupt_exit"] = True
                             log.info(
                                 "engine.interrupt_exit",
@@ -2001,6 +1860,19 @@ class AgenticRAGEngine:
                                 },
                                 event=SSEEventType.THINKING,
                             )
+
+                # P2-CR: 本轮动作完成即落 checkpoint（与 retrieve 分支同款）
+                if not await self._save_loop_checkpoint(state, db):
+                    # 并发败者 fail-closed（与 retrieve 分支同款）
+                    yield SSEEvent(
+                        data={
+                            "type": "error",
+                            "message": "该会话正在其他端处理中，本次回答已中止。",
+                            "reason": "run_aborted_clobber",
+                        },
+                        event=SSEEventType.ERROR,
+                    )
+                    return
                 continue
             # decision == "generate" 或其他 → 退出循环进入生成
             log.info(
@@ -2009,6 +1881,91 @@ class AgenticRAGEngine:
                 session_id=state["session_id"],
             )
             break
+
+    async def _save_loop_checkpoint(self, state: AgentState, db: Any) -> bool:
+        """决策循环每轮动作完成即落 checkpoint — 单次 run 断点续跑（P2-CR）。
+
+        此前 ``agent_checkpoints`` 只在会话边界（``memory.save_session``）
+        写入：多轮对话恢复完整，但单次回答进行到一半进程崩溃只能整轮
+        重来。混合恢复机制（快照 + EventLog base_seq 重放，B7）本为此
+        设计，此处接通最后一环：每轮 retrieve/tool_call 完成后保存快照，
+        崩溃恢复时从 ``_base_seq`` 之后重放事件即得最新状态。
+
+        约束：
+            - db 为 None 时静默跳过（引擎可脱离 db 运行：单测/离线路径）；
+            - 一般异常仅告警不中断 — checkpoint 是尽力而为的旁路持久化，
+              绝不能反噬主循环；
+            - **条件 upsert 拒写（并发败者）除外**：另一存活 run 持有
+              checkpoint 时返回 False，调用方应 fail-closed 中止本轮 run
+              （继续执行只会烧 token 输出一份重复答案）；
+            - 租户契约与 ``memory_manager.save_session`` 同款：单租户
+              NULL 会话 fail-closed RLS 拒写，显式走 system_scope 审计
+              通道（不自动 fail-open）。
+
+        Returns:
+            True = 已保存 / 跳过 / 一般异常（不中止 run）；
+            False = 被并发防御拒写（调用方应中止 run）。
+        """
+        if db is None:
+            return True
+        session_id = state.get("session_id")
+        if not session_id:
+            return True
+        try:
+            from app.core.tenant_context import session_tenant_id, system_scope
+            from app.memory.checkpoint import (
+                RUN_STATUS_RUNNING,
+                RUN_STATUS_FIELD,
+                CheckpointManager,
+            )
+
+            # P0-1: 标记"进行中" — 恢复侧据此判定上次 run 中断
+            state[RUN_STATUS_FIELD] = RUN_STATUS_RUNNING
+            # P0-2: 快照裁剪 — 顶层剔除 callable（如请求级 permission_filter）。
+            # 此前靠 sanitize 层丢弃并每轮告警（噪音）；此处显式排除，
+            # 恢复时由调用方重新注入请求级对象。
+            snapshot = {k: v for k, v in state.items() if not callable(v)}
+
+            manager = CheckpointManager(db)
+            iteration = int(state.get("iteration", 0))
+            # run 归属透传 — 条件 upsert 并发防御 + 心跳刷新（每轮写即心跳）
+            _run_id = state.get("_run_id")
+            if await session_tenant_id(db) is None:
+                async with system_scope(
+                    db, reason="engine.loop_checkpoint_single_tenant"
+                ):
+                    saved = await manager.save_checkpoint_with_event_log(
+                        session_id, snapshot, iteration, run_id=_run_id
+                    )
+            else:
+                saved = await manager.save_checkpoint_with_event_log(
+                    session_id, snapshot, iteration, run_id=_run_id
+                )
+            if not saved:
+                # 并发败者：另一存活 run 持有 checkpoint（Redis 锁降级放行时
+                # 的第二道防线兜底）— 通知调用方中止，防止双跑双答
+                log.warning(
+                    "engine.loop_checkpoint_clobber_rejected",
+                    alert=True,
+                    session_id=session_id,
+                    iteration=iteration,
+                    run_id=_run_id,
+                )
+                return False
+            log.debug(
+                "engine.loop_checkpoint_saved",
+                session_id=session_id,
+                iteration=iteration,
+            )
+            return True
+        except Exception as exc:
+            log.warning(
+                "engine.loop_checkpoint_failed",
+                session_id=state.get("session_id", ""),
+                iteration=state.get("iteration", 0),
+                error=str(exc),
+            )
+            return True
 
     # ------------------------------------------------------------------
     # think：LLM 决策
@@ -3005,14 +2962,13 @@ class AgenticRAGEngine:
         """通过 MCP Client 调用企业系统工具（非流式版本，向后兼容）。
 
         委托给 ``_tool_call_streaming`` 并排空事件流。
-        供 LangGraph 图节点 ``_graph_tool_call`` 及测试用例调用。
+        供测试用例调用。
 
         Find Skills 渐进式技能加载：
             - SKILL_FINDER_ENABLED=True 时，先从用户查询匹配相关技能，
               只加载匹配工具的完整 schema（按需加载，节省 token）；
             - SKILL_FINDER_ENABLED=False 或匹配失败时，fallback 到全量加载。
         """
-        # P1-4: LangGraph 路径不传 db/user_uuid（审批仅支持默认路径）
         async for _ in self._tool_call_streaming(state):
             pass
 
@@ -3066,11 +3022,32 @@ class AgenticRAGEngine:
         ]
 
         try:
+            # P1-2: 请求级 EventLogManager 拾取（未注入时为 None → 跳过标记）
+            from app.memory.event_log import get_current_event_log
+
+            _event_log = get_current_event_log()
             async for chunk in self.llm.chat(messages, tools=tools, stream=False):
                 if isinstance(chunk, dict) and chunk.get("type") == "tool_use":
                     tool_name = chunk.get("name", "unknown")
-                    tool_use_id = chunk.get("id", "")
+                    tool_use_id = chunk.get("id", "") or uuid.uuid4().hex
                     tool_input = chunk.get("input", {})
+
+                    # P1-2: 副作用崩溃窗口标记（执行前）— 与执行后的
+                    # tool_result 构成标记对；恢复时"有 intent 无 result"
+                    # 的调用即为结果不确定项（at-most-once 语义）。
+                    if _event_log is not None:
+                        try:
+                            await _event_log.append(
+                                session_id=state.get("session_id", ""),
+                                event_type="tool_intent",
+                                node_name="tool_call",
+                                iteration=state.get("iteration", 0),
+                                metadata={"call_id": tool_use_id, "tool": tool_name},
+                            )
+                        except Exception as exc:
+                            log.warning(
+                                "engine.tool_intent_log_failed", error=str(exc)
+                            )
 
                     # yield tool_call_start 事件
                     yield SSEEvent(
@@ -3111,6 +3088,25 @@ class AgenticRAGEngine:
                             or '"blocked_by_guard"' in result_str
                         ):
                             status = "error"
+
+                    # P1-2: 副作用崩溃窗口标记（执行后）— 闭合标记对
+                    if _event_log is not None:
+                        try:
+                            await _event_log.append(
+                                session_id=state.get("session_id", ""),
+                                event_type="tool_result",
+                                node_name="tool_call",
+                                iteration=state.get("iteration", 0),
+                                metadata={
+                                    "call_id": tool_use_id,
+                                    "tool": tool_name,
+                                    "status": status,
+                                },
+                            )
+                        except Exception as exc:
+                            log.warning(
+                                "engine.tool_result_log_failed", error=str(exc)
+                            )
 
                     # yield tool_call_end 事件
                     yield SSEEvent(

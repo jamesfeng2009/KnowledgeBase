@@ -30,6 +30,7 @@ from app.intent.router import IntentType
 from app.llm.base import LLMProvider
 from app.llm.factory import get_llm_provider
 from app.memory import MemoryContext, MemoryManager
+from app.memory.checkpoint import RUN_STATUS_FIELD, RUN_STATUS_RUNNING
 from app.memory.event_log import EventLogManager, event_log_scope
 from app.models.conversation import Conversation
 from app.models.conversation import Message as MessageModel
@@ -41,6 +42,7 @@ from app.repositories.conversation_repository import (
 )
 from app.utils.logger import get_logger
 from app.utils.sse import SSEEvent, SSEEventType
+from app.utils.task_lock import TaskLockContext
 
 logger = get_logger(__name__)
 
@@ -75,6 +77,14 @@ class PreparedChat:
     # P0 wiki 层级：检索范围限定（来自 ChatRequest.scope），透传到
     # engine.answer(filters=scope) → retriever.search。None 表示不过滤。
     scope: dict[str, Any] | None = None
+    # P0-1: 上次 run 中断标记（L2 checkpoint 的 _run_status 为 running）
+    # — 恢复侧据此决定提示或断点续跑
+    interrupted_run: bool = False
+    # 断点续跑候选 — interrupted 且 run 心跳未过期（非死 run）
+    resume_candidate: bool = False
+    # 断点续跑状态快照 — 上次中断 run 的 checkpoint state（已剥离
+    # _run_status/_base_seq/_run_id/_run_heartbeat 内部元数据）
+    resume_state: dict[str, Any] | None = None
 
 
 # Agent 类型 → 系统提示词映射。
@@ -339,6 +349,20 @@ class ChatService:
         default_model = get_default_model()
         default_model_id = default_model["id"] if default_model else ""
 
+        # 断点续跑准备 — interrupted 且心跳新鲜的 run 携带恢复快照
+        # （剥离内部元数据后透传 engine.answer(resume_state=...)；
+        # engine 侧还有 fail-closed 注入契约校验，双重防线）。
+        # getattr 防御：测试桩/部分 Mock 的 memory_ctx 可能缺字段。
+        _resume_state: dict[str, Any] | None = None
+        if getattr(memory_ctx, "resume_candidate", False) and isinstance(
+            getattr(memory_ctx, "checkpoint", None), dict
+        ):
+            _resume_state = {
+                k: v
+                for k, v in memory_ctx.checkpoint.items()
+                if k not in ("_run_status", "_base_seq", "_run_id", "_run_heartbeat")
+            }
+
         return PreparedChat(
             query=resolved_query,
             conversation_id=conversation_id,
@@ -354,6 +378,10 @@ class ChatService:
             repetition_info=repetition_info,
             # P0 wiki 层级：scope 透传到 stream_chat → engine.answer
             scope=scope,
+            # 上次 run 中断标记 + 断点续跑候选/快照
+            interrupted_run=getattr(memory_ctx, "interrupted_run", False),
+            resume_candidate=getattr(memory_ctx, "resume_candidate", False),
+            resume_state=_resume_state,
         )
 
     async def stream_chat(
@@ -401,6 +429,36 @@ class ChatService:
             },
             event=SSEEventType.META,
         )
+
+        # 上次 run 中断 — 分支处理：
+        #   a) 自动续跑（AGENT_LOOP_AUTO_RESUME + 心跳新鲜 + 携带恢复快照）：
+        #      resume_state 透传 engine.answer，引擎侧 yield
+        #      "已从第 N 轮断点续跑" 与 _uncertain_tools WARNING 事件；
+        #   b) 心跳过期（死 run）/ 开关关闭 / 无快照：保留原"标记提示"行为。
+        _resume_enabled = False
+        try:
+            from app.config import get_settings
+
+            _resume_enabled = bool(get_settings().AGENT_LOOP_AUTO_RESUME)
+        except Exception:
+            _resume_enabled = False
+        _resume_active = (
+            _resume_enabled
+            and prepared.resume_candidate
+            and prepared.resume_state is not None
+        )
+        if prepared.interrupted_run and not _resume_active:
+            logger.info(
+                "chat.interrupted_run_notice",
+                conversation_id=str(conversation_id),
+            )
+            yield SSEEvent(
+                data={
+                    "content": "检测到上一次回答未完成，已恢复此前上下文继续。",
+                    "reason": "interrupted_run",
+                },
+                event=SSEEventType.THINKING,
+            )
 
         # P3-A: 推送上下文消解结果（如果查询被改写）
         if prepared.original_query and prepared.original_query != prepared.query:
@@ -623,96 +681,150 @@ class ChatService:
                     ),
                 )
             ):
-                try:
-                    try:
-                        async for chunk in engine.answer(
-                            query=query,
-                            user_id=str(self.user.id),
-                            session_id=str(conversation_id),
-                            memory_context=memory_context,
-                            tenant_id=prepared.tenant_id,
-                            db=self.db,
-                            user_uuid=self.user.id,
-                            # T3 意图触发：IntentResult 透传给约束通道（零 LLM 复用）
-                            intent=intent_result,
-                            # P4-E: 传入对话焦点和漂移信息
-                            conversation_focus=prepared.conversation_focus,
-                            drift_info=prepared.drift_info,
-                            # B2-5: 请求级 ABAC 权限下推（kb_ids 召回层过滤 +
-                            # permission_filter 重排前密级过滤）
-                            kb_ids=accessible_kb_id_strs,
-                            permission_filter=permission_filter,
-                            # Bug3: 缓存 key 加入权限视图维度，跨权限视图互不可见
-                            cache_scope=cache_scope,
-                            # P0 wiki 层级：scope 作为 filters 下推到 retriever
-                            # （filters 指纹已并入 cache_scope，防跨层级缓存泄漏）
-                            filters=prepared.scope,
-                            # P0 密级下推：召回层密级白名单（与 permission_filter
-                            # 同源，Final Gate 仍为 DB 权威兜底）
-                            allowed_classifications=allowed_classifications,
-                        ):
-                            # P4-B: 在 token 流中检查后台矛盾检测是否完成
-                            if contra_task and not contra_pushed and contra_task.done():
-                                try:
-                                    contra_result = contra_task.result()
-                                    if contra_result.has_contradiction:
-                                        yield SSEEvent(
-                                            data=contra_result.to_dict(),
-                                            event=SSEEventType.CONTRADICTION_DETECTED,
-                                        )
-                                except Exception:
-                                    pass  # 优雅降级
-                                contra_pushed = True
-
-                            # B2-5: 忠实度拦截重生成答案 — 已流出的旧答案作废，
-                            # 持久化内容替换为完整新答案（与客户端展示一致）。
-                            if (
-                                isinstance(chunk, SSEEvent)
-                                and chunk.event == SSEEventType.ANSWER_REGENERATED
-                                and isinstance(chunk.data, dict)
-                                and chunk.data.get("answer")
-                            ):
-                                full_response_parts = [chunk.data["answer"]]
-                                yield chunk
-                                continue
-
-                            if isinstance(chunk, str):
-                                full_response_parts.append(chunk)
-                            yield chunk
-
-                        # P4-B: 引擎流结束后，检查矛盾检测是否已完成且尚未推送
-                        if contra_task and not contra_pushed:
-                            try:
-                                await asyncio.wait_for(contra_task, timeout=2.0)
-                                if contra_task.done():
-                                    contra_result = contra_task.result()
-                                    if contra_result.has_contradiction:
-                                        yield SSEEvent(
-                                            data=contra_result.to_dict(),
-                                            event=SSEEventType.CONTRADICTION_DETECTED,
-                                        )
-                            except Exception:
-                                pass  # 超时或异常 — 优雅降级
-                    except PermissionError as exc:
-                        # 权限异常 → SSE error 事件（前端可友好展示，而非断流）
-                        logger.info(
-                            "chat.stream_permission_denied",
-                            error=str(exc),
+                # Agent Loop 并发防御 — 同一会话同时只允许一个 run（Redis SETNX）。
+                # 未获取锁 → SSE ERROR 提示后结束（不复读、不排队）；
+                # Redis 不可用时锁降级放行，DB 条件 upsert 是第二道防线。
+                # 锁 TTL 须大于请求总超时（AGENT_TOTAL_TIMEOUT），避免长回答
+                # 中途锁过期被并发请求抢占。
+                async with TaskLockContext(
+                    "agent_loop", str(conversation_id)
+                ) as _run_lock:
+                    if not _run_lock.acquired:
+                        logger.warning(
+                            "chat.agent_loop_lock_busy",
                             conversation_id=str(conversation_id),
                         )
                         yield SSEEvent(
-                            data={"type": "error", "message": str(exc)},
+                            data={
+                                "type": "error",
+                                "message": "该会话正在处理中，请等待当前回答完成后再发送新消息。",
+                            },
                             event=SSEEventType.ERROR,
                         )
                         return
-                finally:
-                    # 外层 try/finally 确保 contra_task 始终被取消或 await，
-                    # 避免非 PermissionError 异常路径下后台任务继续运行泄漏。
-                    if contra_task is not None:
-                        if not contra_task.done():
-                            contra_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await contra_task
+                    # 锁内复验 resume 快照（修复陈旧快照竞态）：prepare_chat
+                    # 在独立短会话提前抓取的 resume_state，可能在排队等锁期间
+                    # 被先行 run 消费/收尾。若最新 checkpoint 已非 running
+                    # （先行 run 已 completed/failed），丢弃快照按新 run 执行 —
+                    # 否则旧快照会通过条件 upsert（行已 completed、心跳已清）
+                    # 把 checkpoint 回退到旧状态。
+                    if _resume_active:
+                        try:
+                            _latest_cp = await self.memory._load_checkpoint_isolated(
+                                str(conversation_id)
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "chat.resume_revalidate_failed",
+                                conversation_id=str(conversation_id),
+                                error=str(exc),
+                            )
+                            _latest_cp = None
+                        if (
+                            not isinstance(_latest_cp, dict)
+                            or _latest_cp.get(RUN_STATUS_FIELD)
+                            != RUN_STATUS_RUNNING
+                        ):
+                            logger.info(
+                                "chat.resume_snapshot_stale_drop",
+                                conversation_id=str(conversation_id),
+                            )
+                            _resume_active = False
+                    try:
+                        try:
+                            async for chunk in engine.answer(
+                                query=query,
+                                user_id=str(self.user.id),
+                                session_id=str(conversation_id),
+                                memory_context=memory_context,
+                                tenant_id=prepared.tenant_id,
+                                db=self.db,
+                                user_uuid=self.user.id,
+                                # T3 意图触发：IntentResult 透传给约束通道（零 LLM 复用）
+                                intent=intent_result,
+                                # P4-E: 传入对话焦点和漂移信息
+                                conversation_focus=prepared.conversation_focus,
+                                drift_info=prepared.drift_info,
+                                # B2-5: 请求级 ABAC 权限下推（kb_ids 召回层过滤 +
+                                # permission_filter 重排前密级过滤）
+                                kb_ids=accessible_kb_id_strs,
+                                permission_filter=permission_filter,
+                                # Bug3: 缓存 key 加入权限视图维度，跨权限视图互不可见
+                                cache_scope=cache_scope,
+                                # P0 wiki 层级：scope 作为 filters 下推到 retriever
+                                # （filters 指纹已并入 cache_scope，防跨层级缓存泄漏）
+                                filters=prepared.scope,
+                                # P0 密级下推：召回层密级白名单（与 permission_filter
+                                # 同源，Final Gate 仍为 DB 权威兜底）
+                                allowed_classifications=allowed_classifications,
+                                # 断点续跑 — 上次中断 run 的状态快照（engine 侧
+                                # 有 fail-closed 注入契约校验，校验不过按新 run）
+                                resume_state=(
+                                    prepared.resume_state if _resume_active else None
+                                ),
+                            ):
+                                # P4-B: 在 token 流中检查后台矛盾检测是否完成
+                                if contra_task and not contra_pushed and contra_task.done():
+                                    try:
+                                        contra_result = contra_task.result()
+                                        if contra_result.has_contradiction:
+                                            yield SSEEvent(
+                                                data=contra_result.to_dict(),
+                                                event=SSEEventType.CONTRADICTION_DETECTED,
+                                            )
+                                    except Exception:
+                                        pass  # 优雅降级
+                                    contra_pushed = True
+
+                                # B2-5: 忠实度拦截重生成答案 — 已流出的旧答案作废，
+                                # 持久化内容替换为完整新答案（与客户端展示一致）。
+                                if (
+                                    isinstance(chunk, SSEEvent)
+                                    and chunk.event == SSEEventType.ANSWER_REGENERATED
+                                    and isinstance(chunk.data, dict)
+                                    and chunk.data.get("answer")
+                                ):
+                                    full_response_parts = [chunk.data["answer"]]
+                                    yield chunk
+                                    continue
+
+                                if isinstance(chunk, str):
+                                    full_response_parts.append(chunk)
+                                yield chunk
+
+                            # P4-B: 引擎流结束后，检查矛盾检测是否已完成且尚未推送
+                            if contra_task and not contra_pushed:
+                                try:
+                                    await asyncio.wait_for(contra_task, timeout=2.0)
+                                    if contra_task.done():
+                                        contra_result = contra_task.result()
+                                        if contra_result.has_contradiction:
+                                            yield SSEEvent(
+                                                data=contra_result.to_dict(),
+                                                event=SSEEventType.CONTRADICTION_DETECTED,
+                                            )
+                                except Exception:
+                                    pass  # 超时或异常 — 优雅降级
+                        except PermissionError as exc:
+                            # 权限异常 → SSE error 事件（前端可友好展示，而非断流）
+                            logger.info(
+                                "chat.stream_permission_denied",
+                                error=str(exc),
+                                conversation_id=str(conversation_id),
+                            )
+                            yield SSEEvent(
+                                data={"type": "error", "message": str(exc)},
+                                event=SSEEventType.ERROR,
+                            )
+                            return
+                    finally:
+                        # 外层 try/finally 确保 contra_task 始终被取消或 await，
+                        # 避免非 PermissionError 异常路径下后台任务继续运行泄漏。
+                        if contra_task is not None:
+                            if not contra_task.done():
+                                contra_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await contra_task
 
         # 7-8. 流式结束后的持久化 — 短事务，写完即释放连接回池
         await self._persist_assistant_result(

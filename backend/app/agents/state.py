@@ -29,7 +29,7 @@ class AgentState(TypedDict, total=False):
     Attributes:
         query: 用户原始问题。
         user_id: 当前用户 ID。
-        session_id: 会话 ID（用于记忆与缓存隔离，兼作 LangGraph thread_id）。
+        session_id: 会话 ID（用于记忆与缓存隔离，兼作 checkpoint session key）。
         messages: 累积的消息列表（system / user / assistant / tool）。
         retrieved_docs: 检索并重排后的文档列表。
         tool_results: MCP 工具调用结果列表。
@@ -75,15 +75,18 @@ class AgentState(TypedDict, total=False):
     # 产出）。透传到 _retrieve → retriever.search 做召回层过滤；
     # None 表示不下推（Final Gate DB 复检兜底）。
     allowed_classifications: list[str] | None
-    # --- LangGraph 专用字段（纯 Python 路径不使用）---
-    # think 节点产出的路由信号：retrieve / tool_call / generate。
-    _decision: str
-    # generate 节点产出的逐 token 片段，供 answer_with_graph 流式回放。
-    _stream_tokens: list[str]
+    # --- 循环出口/计数器字段 ---
     # P0: 规则级出口标记 — 决策循环触发 Clarify / Interrupt 时置位，
     # answer 据此跳过 LLM 生成直接产出固定文案。
     _clarify_exit: bool
     _interrupt_exit: bool
+    # P1-3: 出口计数器（决策循环读写的执行现场，断点续跑时随 state 恢复）。
+    _same_decision_count: int
+    _empty_retrieval_count: int
+    # P0-1: run 状态标记 — 逐轮 checkpoint 写 running，会话边界覆写 completed
+    _run_status: str
+    # P1-2: 副作用崩溃窗口检测结果 — 恢复时"有 intent 无 result"的工具列表
+    _uncertain_tools: list[dict[str, Any]]
     # P1-9: 显式计划状态清单 — [{step_id, action, description, status}]
     # status: pending / done / skipped（app.agents.planner 常量）
     plan_steps: list[dict[str, Any]]

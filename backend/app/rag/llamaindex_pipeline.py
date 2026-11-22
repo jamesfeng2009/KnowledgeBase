@@ -1,9 +1,9 @@
 """LlamaIndex 数据管道 — 文档解析 → 语义分块 → 索引构建 → 混合检索。
 
 定位：RAG 数据层框架，只管数据管道，不管 Agent 决策循环。
-与 LangGraph 的分工：
+与 AgenticRAGEngine 的分工：
   - LlamaIndex：文档解析、分块、索引、检索（数据层）
-  - LangGraph：think → retrieve → generate → reflect（决策层）
+  - AgenticRAGEngine：think → retrieve → generate → reflect（决策层）
 
 遵循单一职责：本模块只负责数据管道，不做 Agent 决策、不做 LLM 生成。
 """
@@ -84,7 +84,7 @@ class LlamaIndexPipeline:
     4. 混合检索：QueryFusionRetriever 融合向量 + 关键词
 
     不做：
-    - Agent 决策循环（LangGraph 负责）
+    - Agent 决策循环（AgenticRAGEngine 负责）
     - LLM 生成（Generator 负责）
     - 权限过滤（PermissionService 在 engine retrieve 节点中调用）
     """

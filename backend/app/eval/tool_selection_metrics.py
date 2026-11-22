@@ -36,7 +36,7 @@ def extract_called_tools(spans: list[dict[str, Any]]) -> list[str]:
     """从标准 Span 证据提取本 case 实际调用的工具名列表（去重保序）。
 
     识别规则：``span_type == "tool.call"`` 且 ``name`` 形如 ``tool:{name}``。
-    排除 LangGraph 节点 Span（name 形如 ``tool_call_iter{N}``，代表迭代节点
+    排除 Agent Loop 迭代节点 Span（name 形如 ``tool_call_iter{N}``，代表迭代节点
     而非具体工具调用）。
 
     Args:

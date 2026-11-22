@@ -27,7 +27,7 @@ from app.models.audit import AuditFlow
 from app.models.base import Base
 from app.models.behavior import UserBehavior
 from app.models.billing import Subscription, Tenant, UsageRecord
-from app.models.checkpoint import AgentCheckpoint
+from app.models.checkpoint import AgentCheckpoint, AgentCheckpointVersion
 from app.models.chunk import ChunkVersion, DocumentChunk
 from app.models.comment import DocumentComment
 from app.models.constraint import ConstraintAuditRecord, ConstraintRule
@@ -110,8 +110,9 @@ __all__ = [
     "SearchLog",
     # 知识主动推送（3.15）
     "Notification",
-    # LangGraph Agent Loop 状态检查点
+    # Agent Loop 状态检查点（最新指针 + 版本历史）
     "AgentCheckpoint",
+    "AgentCheckpointVersion",
     # P2-7: Agent Loop 事件日志（混合恢复 — Checkpoint + Event Log）
     "AgentEventLog",
     # P1: 工具审批持久化

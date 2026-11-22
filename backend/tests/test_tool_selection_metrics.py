@@ -44,7 +44,7 @@ class TestExtractCalledTools:
         assert called == ["knowledge_search", "document_get"]
 
     def test_ignores_node_spans(self) -> None:
-        """LangGraph 节点 Span（name=tool_call_iter{N}）不应被识别为工具调用。"""
+        """Agent Loop 迭代节点 Span（name=tool_call_iter{N}）不应被识别为工具调用。"""
         from app.eval.tool_selection_metrics import extract_called_tools
 
         spans = [

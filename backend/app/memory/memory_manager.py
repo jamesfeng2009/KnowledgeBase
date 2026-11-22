@@ -3,7 +3,7 @@
 
 记忆层级（从快到慢）：
   L1 短期窗口    — 当前对话最近 N 条消息（Message 表）
-  L2 Checkpoint  — LangGraph 会话状态（Agent Loop 中间状态）
+  L2 Checkpoint  — Agent Loop 会话状态（Agent Loop 中间状态）
   L3 Mem0        — 跨会话长期偏好和事实
   L4 工作记忆    — 当前任务相关的实体和关系
 
@@ -13,12 +13,17 @@
 
 import asyncio
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.llm.factory import get_llm_provider
-from app.memory.checkpoint import CheckpointManager
+from app.memory.checkpoint import (
+    RUN_STATUS_FIELD,
+    RUN_STATUS_RUNNING,
+    CheckpointManager,
+)
 from app.memory.conflict_arbiter import (
     ACTION_DISCARD,
     MemoryConflictArbiter,
@@ -64,6 +69,12 @@ class MemoryContext:
         self.checkpoint: dict | None = None  # L2: 会话状态
         self.user_facts: list[dict] = []  # L3: 用户偏好和事实
         self.working_memory: list[dict] = []  # L4: 工作记忆
+        # P0-1: 上次 run 中断标记 — checkpoint 的 _run_status 为 running
+        # 时置 True
+        self.interrupted_run: bool = False
+        # 断点续跑候选 — interrupted 且 run 心跳未过期（非死 run），
+        # chat_service 据此决定是否走自动续跑（AGENT_LOOP_AUTO_RESUME）
+        self.resume_candidate: bool = False
 
     def to_system_prompt(self) -> str:
         """将记忆上下文转换为 system prompt 片段（L2/L3/L4）。
@@ -192,6 +203,31 @@ class MemoryManager:
                     session_id
                 )
 
+    def _heartbeat_fresh(self, checkpoint: dict) -> bool:
+        """run 心跳是否新鲜（未过期）— 过期视为死 run，不做断点续跑。
+
+        心跳随每轮 checkpoint 刷新（run_heartbeat 真实列，load 时以
+        ``_run_heartbeat`` 注入 state）。无心跳（旧行/被 complete_run
+        清空）视为不新鲜，回退到"标记提示"旧行为。
+        """
+        raw = checkpoint.get("_run_heartbeat")
+        if not raw:
+            return False
+        try:
+            hb = datetime.fromisoformat(str(raw))
+        except (TypeError, ValueError):
+            return False
+        if hb.tzinfo is None:
+            hb = hb.replace(tzinfo=timezone.utc)
+        try:
+            from app.config import get_settings
+
+            stale_seconds = int(get_settings().AGENT_LOOP_STALE_SECONDS)
+        except Exception:
+            stale_seconds = 600
+        age = (datetime.now(timezone.utc) - hb).total_seconds()
+        return 0 <= age < stale_seconds
+
     def _get_sidecar(self) -> Any | None:
         """返回副车道检索器；未注入且开关关闭时返回 None（走原逻辑）。
 
@@ -293,6 +329,26 @@ class MemoryManager:
                 )
         else:
             ctx.checkpoint = checkpoint_result
+            # 上次 run 中断检测 — 逐轮 checkpoint 写 running、run 收尾按
+            # run_id 定向标 completed/failed；恢复侧读到 running 说明上次
+            # run 未正常收尾。心跳未过期（非死 run）→ 断点续跑候选。
+            if (
+                isinstance(checkpoint_result, dict)
+                and checkpoint_result.get(RUN_STATUS_FIELD) == RUN_STATUS_RUNNING
+            ):
+                ctx.interrupted_run = True
+                logger.warning(
+                    "checkpoint_interrupted_run_detected",
+                    alert=True,
+                    session_id=session_id,
+                )
+                if self._heartbeat_fresh(checkpoint_result):
+                    ctx.resume_candidate = True
+                    logger.info(
+                        "checkpoint_resume_candidate",
+                        session_id=session_id,
+                        run_id=checkpoint_result.get("_run_id"),
+                    )
 
         if sidecar is not None:
             recall = results[1]
@@ -354,8 +410,19 @@ class MemoryManager:
         if agent_state is not None:
             try:
                 from app.core.tenant_context import session_tenant_id, system_scope
+                from app.memory.checkpoint import (
+                    RUN_STATUS_COMPLETED,
+                    RUN_STATUS_FIELD,
+                )
 
                 iteration = agent_state.get("iteration", 0)
+                # P0-1: 会话边界覆写为"已完成" — 此前每轮逐轮 checkpoint
+                # 写入 running；正常收尾后覆写 completed，恢复侧读到
+                # running 即判定上次 run 中断。不改写调用方原 dict。
+                final_state = {
+                    **agent_state,
+                    RUN_STATUS_FIELD: RUN_STATUS_COMPLETED,
+                }
                 # B7: 混合恢复接线 — 快照记录 base_seq，加载时重放其后增量
                 if self._tenant_id is None and await session_tenant_id(self.db) is None:
                     # 单租户 NULL 会话无 GUC，fail-closed 拒写；调用方显式
@@ -365,11 +432,11 @@ class MemoryManager:
                         reason="memory_manager.single_tenant_checkpoint_save",
                     ):
                         await self.checkpoint.save_checkpoint_with_event_log(
-                            session_id, agent_state, iteration
+                            session_id, final_state, iteration
                         )
                 else:
                     await self.checkpoint.save_checkpoint_with_event_log(
-                        session_id, agent_state, iteration
+                        session_id, final_state, iteration
                     )
             except Exception as e:
                 logger.error(

@@ -725,6 +725,14 @@ class Settings(BaseSettings):
     TASK_LOCK_TTL: int = 1800  # Celery 任务幂等锁 TTL（秒），默认 30 分钟
     TASK_LOCK_REDIS_PREFIX: str = "lock:task:"  # 任务锁 Redis key 前缀
 
+    # === Agent Loop 断点续跑与 Checkpoint 版本化 ===
+    # 中断 run 自动从断点续跑（False 退回"标记提示，不自动续跑"旧行为）
+    AGENT_LOOP_AUTO_RESUME: bool = True
+    # run 心跳过期阈值（秒）— 超过视为死 run，不续跑、允许新 run 接管
+    AGENT_LOOP_STALE_SECONDS: int = 600
+    # 每 session 保留的 checkpoint 版本历史条数（agent_checkpoint_versions 裁剪）
+    AGENT_CHECKPOINT_VERSION_RETENTION: int = 20
+
     # === P1-B 内容哈希去重 ===
     DEDUP_SCOPE_KB_ONLY: bool = True  # 查重范围仅限同 KB 内（False=全局查重）
 
@@ -970,6 +978,8 @@ class Settings(BaseSettings):
         "CIRCUIT_BREAKER_HALF_OPEN_MAX_CALLS",
         "CIRCUIT_BREAKER_FAILURE_WINDOW",
         "TASK_LOCK_TTL",
+        "AGENT_LOOP_STALE_SECONDS",
+        "AGENT_CHECKPOINT_VERSION_RETENTION",
         "DOCUMENT_RESCAN_STUCK_HOURS",
         "DOCUMENT_RESCAN_BATCH_SIZE",
         "GRAPH_SEARCH_MAX_DEPTH",
